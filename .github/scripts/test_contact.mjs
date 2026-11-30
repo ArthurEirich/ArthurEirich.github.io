@@ -3,17 +3,17 @@ import {test} from "node:test";
 import {onRequest} from "../../functions/api/contact.js";
 
 const origin = "https://eiricha.com";
+const recipient = "kontakt@eiricha.com";
 const env = {
     CONTACT_BACKEND_ENABLED: "true", CF_PAGES_BRANCH: "main",
     CLOUDFLARE_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
-    CLOUDFLARE_EMAIL_API_TOKEN: "mock-api-token", CONTACT_EMAIL_FROM: "anfragen@eiricha.com",
+    CLOUDFLARE_EMAIL_API_TOKEN: "mock-api-token", CONTACT_EMAIL_FROM: "anfragen@eiricha.com", CONTACT_EMAIL_TO: recipient,
     TURNSTILE_SITE_KEY: "isolatedMockSiteKey", TURNSTILE_SECRET_KEY: "isolatedMockSecret"
 };
 const valid = {
     name: "Example", contact: "reply@example.test", service: "wifi", message: "Please call\nThank you",
     language: "en", privacy: "yes", honeypot: "", token: "isolated-mock-token"
 };
-const recipient = "arthur.eirich.88@gmail.com";
 
 function send({
     url = origin + "/api/contact", method = "POST", options = {},
@@ -66,7 +66,7 @@ test("isolates preview and disabled contact and rejects unsafe routing and conte
 test("rejects missing or test configuration before outbound requests", async (t) => {
     const calls = mock(t);
     for (const name of ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_EMAIL_API_TOKEN",
-        "CONTACT_EMAIL_FROM", "TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"]) {
+        "CONTACT_EMAIL_FROM", "CONTACT_EMAIL_TO", "TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"]) {
         assert.equal((await send({options: {[name]: undefined}})).status, 503);
     }
     assert.equal((await send({options: {TURNSTILE_SITE_KEY: "1x00000000000000000000AA"}})).status, 503);
@@ -74,10 +74,32 @@ test("rejects missing or test configuration before outbound requests", async (t)
     assert.equal(calls.length, 0);
 });
 
+test("rejects invalid destinations and the legacy Gmail address without sending", async (t) => {
+    const calls = mock(t);
+    for (const destination of ["", "not-an-address", "info@eiricha.com", "arthur.eirich.88@gmail.com",
+        "kontakt@eiricha.com ", "kontakt@eiricha.com,copy@example.test"]) {
+        const response = await send({options: {CONTACT_EMAIL_TO: destination}});
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), {success: false, error: "unavailable"});
+    }
+    assert.equal(calls.length, 0);
+});
+
+test("does not report acceptance when Email Sending returns only the legacy recipient", async (t) => {
+    const calls = mock(t, {email: () => Response.json({
+        success: true, result: {message_id: "mock-id", delivered: ["arthur.eirich.88@gmail.com"]}
+    })});
+    const response = await send();
+    assert.equal(response.status, 502);
+    assert.equal(calls.length, 2);
+    assert.equal(JSON.parse(calls[1].request.body).to, recipient);
+});
+
 test("rejects malformed, injected, oversized and unexpected form input", async (t) => {
     const calls = mock(t);
     for (const data of [
         {...valid, attachments: []}, {...valid, from: "fake@example.test"},
+        {...valid, to: recipient}, {...valid, recipient},
         {...valid, language: "fr"}, {...valid, service: "<script>"}, {...valid, service: "__proto__"},
         {...valid, contact: "reply@example.test\r\nBcc: evil@example.test"},
         {...valid, contact: "Doe <reply@example.test>"}, {...valid, contact: "a..b@example.test"},
@@ -142,6 +164,7 @@ test("preserves phone-only enquiries and uses a German subject without Reply-To"
         ...valid, contact: "+41 (0)76 123 45 67", language: "de", service: "other"
     })})).status, 200);
     const data = JSON.parse(calls[1].request.body);
+    assert.equal(data.to, recipient);
     assert.equal(data.reply_to, undefined);
     assert.equal(data.subject, "Neue Kundenanfrage | Sonstiges");
     assert.match(data.text, /Kontakt: \+41/);

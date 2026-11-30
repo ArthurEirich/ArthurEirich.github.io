@@ -1,7 +1,7 @@
 import {productionOrigin, services} from "../../analytics-schema.mjs";
 
 const sender = "anfragen@eiricha.com";
-const recipient = "arthur.eirich.88@gmail.com";
+const approvedRecipient = "kontakt@eiricha.com";
 const action = "contact";
 const maxBytes = 16_384;
 const fields = ["name", "contact", "service", "message", "language", "privacy", "honeypot", "token"];
@@ -85,7 +85,7 @@ async function verify(token, secret) {
     return result?.success === true && result.hostname === "eiricha.com" && result.action === action;
 }
 
-async function deliver(form, env) {
+async function deliver(form, env, recipient) {
     const topic = topics[form.language][form.service];
     const english = form.language === "en";
     const data = {
@@ -135,12 +135,13 @@ export async function onRequest({request, env}) {
     const length = request.headers.get("Content-Length");
     if (length !== null && !/^\d+$/.test(length)) return reply(400, "invalid_request");
     if (length !== null && Number(length) > maxBytes) return reply(413, "too_large");
+    const recipient = env.CONTACT_EMAIL_TO;
     if (!/^[a-f\d]{32}$/i.test(env.CLOUDFLARE_ACCOUNT_ID ?? "") ||
         !env.CLOUDFLARE_EMAIL_API_TOKEN?.trim() ||
         !/^[a-zA-Z0-9_-]{10,100}$/.test(env.TURNSTILE_SITE_KEY ?? "") ||
         !env.TURNSTILE_SECRET_KEY?.trim() || /^[123]x0{8}/.test(env.TURNSTILE_SITE_KEY) ||
         /^[123]x0{8}/.test(env.TURNSTILE_SECRET_KEY) ||
-        env.CONTACT_EMAIL_FROM !== sender) return reply(503, "unavailable");
+        env.CONTACT_EMAIL_FROM !== sender || recipient !== approvedRecipient) return reply(503, "unavailable");
 
     let form;
     try {
@@ -158,7 +159,7 @@ export async function onRequest({request, env}) {
         return reply(503, "verification_unavailable");
     }
     try {
-        if (await deliver(form, env)) return reply(200);
+        if (await deliver(form, env, recipient)) return reply(200);
     } catch {
         // The provider may already have accepted the message. Never retry here.
     }

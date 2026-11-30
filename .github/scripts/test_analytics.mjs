@@ -383,7 +383,29 @@ test("contact builds independently of either analytics product and keeps FormSub
                 TURNSTILE_SITE_KEY: siteKey, CONVERSION_ANALYTICS_ENABLED: "", WEB_ANALYTICS_BEACON_TOKEN: ""}
         }
     );
+    const pages = ["index.html", "en/index.html"];
+    const legacyAddress = "arthur.eirich.88@gmail.com";
+    const checkPublicAddresses = () => {
+        for (const path of readdirSync("dist", {recursive: true}).filter((name) => name.endsWith(".html"))) {
+            const html = readFileSync("dist/" + path, "utf8");
+            for (const [, address] of html.matchAll(/(?:mailto:|"email"\s*:\s*")([^"?&]+)/g)) {
+                assert.equal(address, "kontakt@eiricha.com", path);
+            }
+            const publicHtml = html.replaceAll(`https://formsubmit.co/${legacyAddress}`, "")
+                .replaceAll(`https://formsubmit.co/ajax/${legacyAddress}`, "");
+            assert(!publicHtml.includes(legacyAddress), path);
+            assert(!html.includes("anfragen@eiricha.com"), path);
+            if (pages.includes(path)) {
+                assert(html.includes('"email": "kontakt@eiricha.com"'), path);
+                assert(html.includes('href="mailto:kontakt@eiricha.com"'), path);
+                assert(html.includes("STRATO GmbH, Otto-Ostrowski-Straße 7, 10249 Berlin"), path);
+                assert(html.includes('data-msg-error=') && /data-msg-error="[^"]*kontakt@eiricha\.com/.test(html), path);
+            }
+        }
+    };
+
     build("main", "true");
+    checkPublicAddresses();
     assert(existsSync("dist/contact.js"));
     assert(!existsSync("dist/analytics.js"));
     assert(!readFileSync("dist/wlan-hilfe-zuerich/index.html", "utf8").includes("isolatedMockSiteKey"));
@@ -393,16 +415,34 @@ test("contact builds independently of either analytics product and keeps FormSub
         assert(html.includes(`data-contact-language="${language}"`));
         assert(html.includes('data-contact-status="cloudflare">'));
         assert(html.includes('data-contact-status="formsubmit" hidden'));
+        assert(!html.includes(legacyAddress));
         assert(!html.includes("formsubmit.co/ajax"));
         assert(!html.includes('name="_captcha"'));
+        const activeNotice = html.match(/<p data-contact-status="cloudflare">([\s\S]*?)<\/p>/)[1];
+        assert(activeNotice.includes("Cloudflare Turnstile"));
+        assert(activeNotice.includes("Cloudflare Email Sending"));
+        assert(activeNotice.includes("kontakt@eiricha.com"));
+        assert(activeNotice.includes("30"));
+        assert(!activeNotice.includes("Gmail"));
     }
     build("feature", "true");
+    checkPublicAddresses();
     assert(!existsSync("dist/contact.js"));
     assert(!readFileSync("dist/en/index.html", "utf8").includes("formsubmit.co/ajax"));
     assert(readFileSync("dist/en/index.html", "utf8").includes('data-contact-preview="true"'));
     assert(!readFileSync("dist/en/index.html", "utf8").includes("isolatedMockSiteKey"));
     assert.throws(() => build("main", "true", ""));
     build("main", "");
+    checkPublicAddresses();
     assert(!existsSync("dist/contact.js"));
-    assert(readFileSync("dist/en/index.html", "utf8").includes("formsubmit.co/ajax"));
+    for (const path of pages) {
+        const html = readFileSync("dist/" + path, "utf8");
+        assert(html.includes(`action="https://formsubmit.co/${legacyAddress}"`));
+        assert(html.includes(`data-endpoint="https://formsubmit.co/ajax/${legacyAddress}"`));
+        assert(html.includes('data-contact-status="cloudflare" hidden'));
+        const legacyNotice = html.match(/<p data-contact-status="formsubmit">([\s\S]*?)<\/p>/)[1];
+        assert(legacyNotice.includes("Gmail"));
+        assert(legacyNotice.includes("30"));
+        assert(!legacyNotice.includes("Cloudflare Email Sending"));
+    }
 });
