@@ -33,6 +33,23 @@ The [Pages Functions binding list](https://developers.cloudflare.com/pages/funct
 
 Keep the existing `ANALYTICS` binding and analytics settings independent. Leave `CONVERSION_ANALYTICS_ENABLED` and `WEB_ANALYTICS_BEACON_TOKEN` unset as part of this migration. `/api/contact` returns 404 when disabled or accessed through a preview hostname. A missing public key blocks the enabled build. Incomplete runtime configuration prevents delivery.
 
+## Diagnose HTTP 503 with Pages Functions live logs
+
+HTTP 503 with `{"success":false,"error":"unavailable"}` means the contact Function rejected its runtime configuration before reading the form or calling either provider. The build can stage the contact form and its public Turnstile site key successfully even when the running deployment is missing a binding. Check **Production** rather than **Preview**, and check the exact deployment serving `eiricha.com`. Settings visible in the dashboard can differ from the bindings applied when that deployment was built. Cloudflare requires secrets to be set before a deployment can use them. The app reports runtime configuration errors only in deployments containing these diagnostics. [Pages Functions variables and secrets](https://developers.cloudflare.com/pages/functions/bindings/#environment-variables)
+
+1. In Cloudflare, open **Workers & Pages → eirich-it-services → Deployments**, select the active Production deployment, then open **View details → Functions** and start the live stream. Alternatively, use `npx wrangler pages deployment tail <deployment-id-or-url> --project-name eirich-it-services` with access to that project. [Cloudflare Pages debugging and logging](https://developers.cloudflare.com/pages/functions/debugging-and-logging/)
+2. With the stream open, run this probe. It contains no customer data or Turnstile token.
+
+   ```sh
+   curl -i https://eiricha.com/api/contact \
+     -H 'Origin: https://eiricha.com' \
+     -H 'Content-Type: application/json' \
+     --data '{}'
+   ```
+
+   The same 503 still indicates a configuration problem. Once the bindings pass validation, this probe returns HTTP 400 with `invalid_request`. The empty object never reaches Turnstile or Email Sending.
+3. Look for `[contact] Invalid runtime configuration: CONTACT_EMAIL_TO (missing)` or other messages with that prefix. Each failing binding gets one warning per request. `missing` means absent at runtime. `empty` includes whitespace-only values. `invalid_format` indicates a malformed value for that binding. `unexpected_value` indicates a well-formed address other than the approved one. `prohibited_test_credentials` means the production guard recognized a Turnstile test credential. Check the corresponding Production variable or secret entry. The app messages include only binding names and these reason codes. Share those specific messages instead of a full log stream.
+
 ## Verification, rollout and rollback
 
 1. Review the bilingual contact disclosures, the Email Service logging settings, and the unresolved items below. Turn off Email preview for this domain if content in Activity Log is unnecessary. Make sure Pages, Workers and external log configuration do not capture request bodies, credentials or the Turnstile token.

@@ -120,6 +120,41 @@ async function deliver(form, env, recipient) {
         [result.delivered, result.queued].some((addresses) => Array.isArray(addresses) && addresses.includes(recipient));
 }
 
+const testCredential = /^[123]x0{8}/;
+const configurationChecks = {
+    CLOUDFLARE_ACCOUNT_ID: (value) => /^[a-f\d]{32}$/i.test(value) ? null : "invalid_format",
+    CLOUDFLARE_EMAIL_API_TOKEN: () => null,
+    TURNSTILE_SITE_KEY: (value) => {
+        if (!/^[a-zA-Z0-9_-]{10,100}$/.test(value)) return "invalid_format";
+        return testCredential.test(value) ? "prohibited_test_credentials" : null;
+    },
+    TURNSTILE_SECRET_KEY: (value) => testCredential.test(value) ? "prohibited_test_credentials" : null,
+    CONTACT_EMAIL_FROM: (value) => addressError(value, sender),
+    CONTACT_EMAIL_TO: (value) => addressError(value, approvedRecipient)
+};
+
+function addressError(value, expected) {
+    if (value === expected) return null;
+    return emailPattern.test(value) ? "unexpected_value" : "invalid_format";
+}
+
+function hasValidConfiguration(env) {
+    let valid = true;
+    for (const [name, check] of Object.entries(configurationChecks)) {
+        const value = env[name];
+        let reason;
+        if (value == null) reason = "missing";
+        else if (typeof value !== "string") reason = "invalid_format";
+        else if (!value.trim()) reason = "empty";
+        else reason = check(value);
+        if (reason) {
+            console.warn(`[contact] Invalid runtime configuration: ${name} (${reason})`);
+            valid = false;
+        }
+    }
+    return valid;
+}
+
 export async function onRequest({request, env}) {
     const url = new URL(request.url);
     if (url.origin !== productionOrigin || url.pathname !== "/api/contact" || url.search ||
@@ -135,13 +170,7 @@ export async function onRequest({request, env}) {
     const length = request.headers.get("Content-Length");
     if (length !== null && !/^\d+$/.test(length)) return reply(400, "invalid_request");
     if (length !== null && Number(length) > maxBytes) return reply(413, "too_large");
-    const recipient = env.CONTACT_EMAIL_TO;
-    if (!/^[a-f\d]{32}$/i.test(env.CLOUDFLARE_ACCOUNT_ID ?? "") ||
-        !env.CLOUDFLARE_EMAIL_API_TOKEN?.trim() ||
-        !/^[a-zA-Z0-9_-]{10,100}$/.test(env.TURNSTILE_SITE_KEY ?? "") ||
-        !env.TURNSTILE_SECRET_KEY?.trim() || /^[123]x0{8}/.test(env.TURNSTILE_SITE_KEY) ||
-        /^[123]x0{8}/.test(env.TURNSTILE_SECRET_KEY) ||
-        env.CONTACT_EMAIL_FROM !== sender || recipient !== approvedRecipient) return reply(503, "unavailable");
+    if (!hasValidConfiguration(env)) return reply(503, "unavailable");
 
     let form;
     try {
@@ -159,7 +188,7 @@ export async function onRequest({request, env}) {
         return reply(503, "verification_unavailable");
     }
     try {
-        if (await deliver(form, env, recipient)) return reply(200);
+        if (await deliver(form, env, env.CONTACT_EMAIL_TO)) return reply(200);
     } catch {
         // The provider may already have accepted the message. Never retry here.
     }
