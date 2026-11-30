@@ -44,6 +44,7 @@ function mock(t, {
 
 test("isolates preview and disabled contact and rejects unsafe routing and content types", async (t) => {
     const calls = mock(t);
+    const warn = t.mock.method(console, "warn", () => {});
     for (const [options, status] of [
         [{url: "https://preview.pages.dev/api/contact"}, 404],
         [{options: {CF_PAGES_BRANCH: "feature"}}, 404],
@@ -55,33 +56,79 @@ test("isolates preview and disabled contact and rejects unsafe routing and conte
         [{headers: {"Sec-Fetch-Site": "cross-site"}}, 403],
         [{headers: {"Content-Type": "multipart/form-data; boundary=abc"}}, 415]
     ]) {
-        const response = await send(options);
+        const response = await send({...options, options: {CONTACT_EMAIL_TO: undefined, ...options.options}});
         assert.equal(response.status, status);
         assert.equal(response.headers.get("Cache-Control"), "no-store");
         assert.equal(response.headers.has("Access-Control-Allow-Origin"), false);
     }
     assert.equal(calls.length, 0);
+    assert.equal(warn.mock.callCount(), 0);
 });
 
-test("rejects missing or test configuration before outbound requests", async (t) => {
+test("identifies missing runtime variables before outbound requests", async (t) => {
     const calls = mock(t);
+    const warn = t.mock.method(console, "warn", () => {});
     for (const name of ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_EMAIL_API_TOKEN",
         "CONTACT_EMAIL_FROM", "CONTACT_EMAIL_TO", "TURNSTILE_SITE_KEY", "TURNSTILE_SECRET_KEY"]) {
-        assert.equal((await send({options: {[name]: undefined}})).status, 503);
+        const response = await send({options: {[name]: undefined}, body: "{}"});
+        assert.equal(response.status, 503);
+        assert.deepEqual(await response.json(), {success: false, error: "unavailable"});
+        assert.deepEqual(warn.mock.calls.at(-1).arguments, [`[contact] Invalid runtime configuration: ${name} (missing)`]);
     }
-    assert.equal((await send({options: {TURNSTILE_SITE_KEY: "1x00000000000000000000AA"}})).status, 503);
-    assert.equal((await send({options: {CONTACT_EMAIL_FROM: "other@example.test"}})).status, 503);
+    const validConfigurationProbe = await send({body: "{}"});
+    assert.equal(validConfigurationProbe.status, 400);
+    assert.deepEqual(await validConfigurationProbe.json(), {success: false, error: "invalid_request"});
+    assert.equal(warn.mock.callCount(), 6);
     assert.equal(calls.length, 0);
 });
 
-test("rejects invalid destinations and the legacy Gmail address without sending", async (t) => {
+test("classifies empty, malformed, unexpected and test values without logging input or making requests", async (t) => {
     const calls = mock(t);
-    for (const destination of ["", "not-an-address", "info@eiricha.com", "arthur.eirich.88@gmail.com",
-        "kontakt@eiricha.com ", "kontakt@eiricha.com,copy@example.test"]) {
-        const response = await send({options: {CONTACT_EMAIL_TO: destination}});
+    const warn = t.mock.method(console, "warn", () => {});
+    const otherLogs = ["log", "info", "debug", "error"].map((level) => t.mock.method(console, level, () => {}));
+    const response = await send({
+        options: {
+            CLOUDFLARE_ACCOUNT_ID: "account-id-value",
+            CLOUDFLARE_EMAIL_API_TOKEN: "  \t ",
+            TURNSTILE_SITE_KEY: "site-key-value/invalid",
+            TURNSTILE_SECRET_KEY: "1x0000000000000000000000000000000AA",
+            CONTACT_EMAIL_FROM: "unexpected-from@example.test",
+            CONTACT_EMAIL_TO: "arthur.eirich.88@gmail.com"
+        },
+        headers: {"X-Private-Test": "private-header-value"}
+    });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {success: false, error: "unavailable"});
+    assert.deepEqual(warn.mock.calls.map(({arguments: args}) => args), [
+        ["[contact] Invalid runtime configuration: CLOUDFLARE_ACCOUNT_ID (invalid_format)"],
+        ["[contact] Invalid runtime configuration: CLOUDFLARE_EMAIL_API_TOKEN (empty)"],
+        ["[contact] Invalid runtime configuration: TURNSTILE_SITE_KEY (invalid_format)"],
+        ["[contact] Invalid runtime configuration: TURNSTILE_SECRET_KEY (prohibited_test_credentials)"],
+        ["[contact] Invalid runtime configuration: CONTACT_EMAIL_FROM (unexpected_value)"],
+        ["[contact] Invalid runtime configuration: CONTACT_EMAIL_TO (unexpected_value)"]
+    ]);
+    assert(otherLogs.every((entry) => entry.mock.callCount() === 0));
+    assert.equal(calls.length, 0);
+});
+
+test("rejects invalid destinations and test site keys with safe reasons", async (t) => {
+    const calls = mock(t);
+    const warn = t.mock.method(console, "warn", () => {});
+    for (const [name, value, reason] of [
+        ["CONTACT_EMAIL_TO", "", "empty"],
+        ["CONTACT_EMAIL_TO", "not-an-address", "invalid_format"],
+        ["CONTACT_EMAIL_TO", "info@eiricha.com", "unexpected_value"],
+        ["CONTACT_EMAIL_TO", "kontakt@eiricha.com ", "invalid_format"],
+        ["CONTACT_EMAIL_TO", "kontakt@eiricha.com,copy@example.test", "invalid_format"],
+        ["TURNSTILE_SITE_KEY", "1x00000000000000000000AA", "prohibited_test_credentials"],
+        ["TURNSTILE_SECRET_KEY", "", "empty"]
+    ]) {
+        const response = await send({options: {[name]: value}});
         assert.equal(response.status, 503);
         assert.deepEqual(await response.json(), {success: false, error: "unavailable"});
+        assert.deepEqual(warn.mock.calls.at(-1).arguments, [`[contact] Invalid runtime configuration: ${name} (${reason})`]);
     }
+    assert.equal(warn.mock.callCount(), 7);
     assert.equal(calls.length, 0);
 });
 
