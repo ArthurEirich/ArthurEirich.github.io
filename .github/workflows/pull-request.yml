@@ -20,6 +20,11 @@ jobs:
           package-manager-cache: false
       - name: Test analytics, consent and contact
         run: node --test .github/scripts/test_analytics.mjs .github/scripts/test_consent.mjs .github/scripts/test_contact.mjs
+      - name: Install locked Workers runtime test dependency
+        working-directory: .github/scripts/workers-deps
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test contact fetch compatibility in workerd
+        run: node --test .github/scripts/test_contact_workers.mjs
       - name: Test IndexNow
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts -v
       - name: Validate disabled and enabled Pages output

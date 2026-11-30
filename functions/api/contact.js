@@ -68,21 +68,60 @@ function validate(data) {
     };
 }
 
+const siteverifyUnavailableCodes = ["internal-error", "missing-input-secret", "invalid-input-secret"];
+const siteverifyRejectedCodes = ["missing-input-response", "invalid-input-response", "bad-request", "timeout-or-duplicate"];
+
+function warnProvider(provider, reason, detail) {
+    const suffix = detail === undefined ? "" : ` (${detail})`;
+    console.warn(`[contact] ${provider}: ${reason}${suffix}`);
+}
+
+async function requestProvider(provider, url, options, timeout) {
+    const signal = AbortSignal.timeout(timeout);
+    let body;
+    try {
+        // Pages compatibility dates before 2026-12-22 may not support redirect: "error".
+        const response = await fetch(url, {...options, signal, redirect: "manual"});
+        if (!response.ok) {
+            const redirected = response.status >= 300 && response.status < 400;
+            warnProvider(provider, redirected ? "unexpected_redirect" : "http_failure", response.status);
+            return undefined;
+        }
+        body = await response.text();
+    } catch {
+        warnProvider(provider, signal.aborted ? "timeout" : "network_failure");
+        return undefined;
+    }
+    try {
+        return JSON.parse(body);
+    } catch {
+        warnProvider(provider, "invalid_provider_response");
+        return undefined;
+    }
+}
+
 async function verify(token, secret) {
     if (!token || token.length > 2048 || !singleLine.test(token)) return false;
-    const verification = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+    const result = await requestProvider("turnstile", "https://challenges.cloudflare.com/turnstile/v0/siteverify", {
         method: "POST",
-        body: new URLSearchParams({secret, response: token}),
-        signal: AbortSignal.timeout(8000),
-        redirect: "error"
-    });
-    if (!verification.ok) throw new Error("Turnstile unavailable");
-    const result = await verification.json();
-    if (result?.["error-codes"]?.some((code) =>
-        ["internal-error", "missing-input-secret", "invalid-input-secret"].includes(code))) {
+        body: new URLSearchParams({secret, response: token})
+    }, 8000);
+    if (result === undefined) throw new Error("Turnstile unavailable");
+
+    const codes = result?.["error-codes"];
+    if (codes != null && !Array.isArray(codes)) {
+        warnProvider("turnstile", "invalid_provider_response");
         throw new Error("Turnstile unavailable");
     }
-    return result?.success === true && result.hostname === "eiricha.com" && result.action === action;
+    // Only log values drawn from the fixed allowlist, never values copied from Siteverify.
+    const recognized = [...siteverifyUnavailableCodes, ...siteverifyRejectedCodes]
+        .filter((code) => codes?.includes(code));
+    for (const code of recognized) warnProvider("turnstile", "siteverify_error", code);
+    if (siteverifyUnavailableCodes.some((code) => recognized.includes(code))) throw new Error("Turnstile unavailable");
+
+    if (result?.success === true && result.hostname === "eiricha.com" && result.action === action) return true;
+    if (result?.success !== false || !recognized.length) warnProvider("turnstile", "invalid_provider_response");
+    return false;
 }
 
 async function deliver(form, env, recipient) {
@@ -101,7 +140,8 @@ async function deliver(form, env, recipient) {
         ].join("\n")
     };
     if (form.email) data.reply_to = form.email;
-    const response = await fetch(
+    const response = await requestProvider(
+        "email_sending",
         `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/email/sending/send`,
         {
             method: "POST",
@@ -109,15 +149,19 @@ async function deliver(form, env, recipient) {
                 Authorization: `Bearer ${env.CLOUDFLARE_EMAIL_API_TOKEN}`,
                 "Content-Type": "application/json"
             },
-            body: JSON.stringify(data),
-            signal: AbortSignal.timeout(12000),
-            redirect: "error"
-        }
+            body: JSON.stringify(data)
+        },
+        12000
     );
-    if (!response.ok) return false;
-    const {success, result} = await response.json();
-    return success === true && Boolean(result?.message_id) &&
-        [result.delivered, result.queued].some((addresses) => Array.isArray(addresses) && addresses.includes(recipient));
+    if (response === undefined) return false;
+    const {success, result} = response ?? {};
+    const acceptedDestinations = [result?.delivered, result?.queued].filter(Array.isArray);
+    if (success === true && Boolean(result?.message_id) &&
+        acceptedDestinations.some((addresses) => addresses.includes(recipient))) return true;
+    const rejected = success === false || (success === true && Boolean(result?.message_id) &&
+        [result.delivered, result.queued, result.permanent_bounces, result.suppressed_recipients].some(Array.isArray));
+    warnProvider("email_sending", rejected ? "provider_rejected" : "invalid_provider_response");
+    return false;
 }
 
 const testCredential = /^[123]x0{8}/;
