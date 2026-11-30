@@ -5,7 +5,7 @@ const {after, before, test} = require("node:test");
 
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || require.resolve("playwright", {paths: [process.cwd()]}));
 const origin = "https://eiricha.com";
-const recipient = "arthur.eirich.88@gmail.com";
+const recipient = "kontakt@eiricha.com";
 const account = "0123456789abcdef0123456789abcdef";
 const preferenceKey = "eiricha.analyticsConsent";
 let browser;
@@ -56,7 +56,7 @@ async function fixture(t, flags, {mobile = false, signal} = {}) {
     };
     const config = {CONTACT_BACKEND_ENABLED: flags.contact ? "true" : "", CF_PAGES_BRANCH: "main",
         CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_EMAIL_API_TOKEN: "test-secret",
-        CONTACT_EMAIL_FROM: "anfragen@eiricha.com", TURNSTILE_SECRET_KEY: "test-secret",
+        CONTACT_EMAIL_FROM: "anfragen@eiricha.com", CONTACT_EMAIL_TO: recipient, TURNSTILE_SECRET_KEY: "test-secret",
         TURNSTILE_SITE_KEY: "isolatedMockSiteKey"};
     t.mock.method(globalThis, "fetch", async (url, request) => {
         if (url === "https://challenges.cloudflare.com/turnstile/v0/siteverify") {
