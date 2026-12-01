@@ -50,6 +50,18 @@ HTTP 503 with `{"success":false,"error":"unavailable"}` means the contact Functi
    The same 503 still indicates a configuration problem. Once the bindings pass validation, this probe returns HTTP 400 with `invalid_request`. The empty object never reaches Turnstile or Email Sending.
 3. Look for `[contact] Invalid runtime configuration: CONTACT_EMAIL_TO (missing)` or other messages with that prefix. Each failing binding gets one warning per request. `missing` means absent at runtime. `empty` includes whitespace-only values. `invalid_format` indicates a malformed value for that binding. `unexpected_value` indicates a well-formed address other than the approved one. `prohibited_test_credentials` means the production guard recognized a Turnstile test credential. Check the corresponding Production variable or secret entry. The app messages include only binding names and these reason codes. Share those specific messages instead of a full log stream.
 
+## Verify provider fetch compatibility
+
+The production Pages compatibility date is `2026-11-24`. A local workerd test at that date, with no compatibility flags, reproduces a `TypeError` when `fetch()` uses `redirect: "error"`. The request fails before it reaches the outbound transport. Cloudflare documents support through the `fetch_redirect_error` flag or compatibility dates from `2026-12-22`. The contact Function uses `redirect: "manual"` for Siteverify and Email Sending and rejects every non-success HTTP status before reading the response. Redirects are never followed. This fix requires no change to the Pages compatibility date or flags. [Cloudflare changelog](https://developers.cloudflare.com/changelog/post/2026-11-28-fetch-redirect-error/) · [Compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/)
+
+After an approved release, tail the active production deployment and run the empty-object probe above. A 400 `invalid_request` confirms the runtime configuration guard passed. To test Siteverify without sending mail, use the same URL and headers with the following synthetic JSON. The deliberately invalid nonempty token should return HTTP 400 with `verification` and log only the approved `invalid-input-response` code. A failed Siteverify check prevents Email Sending.
+
+```json
+{"name":"Synthetic smoke test","contact":"noreply@example.test","service":"","message":"Siteverify probe","language":"en","privacy":"yes","honeypot":"","token":"deliberately-invalid-siteverify-token"}
+```
+
+Next, complete Turnstile and submit one controlled enquiry from the live form. Expect HTTP 200 with `success: true`, then verify the message in STRATO. If the request returns 503 `verification_unavailable` or 502 `delivery_unconfirmed`, inspect the corresponding `turnstile` or `email_sending` warning. Warnings use fixed reason codes for network failures, timeouts, redirects, non-success status, invalid responses and provider rejections. Only numeric statuses and allowlisted Siteverify codes are included as details. For an ambiguous Email Sending failure, check Activity Log and the inbox before any manual resubmission.
+
 ## Verification, rollout and rollback
 
 1. Review the bilingual contact disclosures, the Email Service logging settings, and the unresolved items below. Turn off Email preview for this domain if content in Activity Log is unnecessary. Make sure Pages, Workers and external log configuration do not capture request bodies, credentials or the Turnstile token.
@@ -75,3 +87,10 @@ python3 .github/scripts/validate_pages.py
 ```
 
 This dummy build exercises markup only. Do not deploy it.
+
+The local Workers integration tests run the actual Pages Function in a pinned workerd process at compatibility date `2026-11-24` with no compatibility flags. A mock outbound service handles all subrequests while the runtime's native fetch implementation handles redirect behavior. All bindings and submissions contain test data and no requests can reach the live providers.
+
+```bash
+npm ci --ignore-scripts --prefix .github/scripts/workers-deps
+node --test .github/scripts/test_contact_workers.mjs
+```

@@ -193,7 +193,7 @@ test("sends plain text to a fixed verified recipient and reports queued acceptan
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), {success: true});
     const {request} = calls[1];
-    assert.equal(request.redirect, "error");
+    assert.equal(request.redirect, "manual");
     assert.equal(request.headers.Authorization, "Bearer mock-api-token");
     assert.deepEqual(JSON.parse(request.body), {
         from: {address: "anfragen@eiricha.com", name: "Eirich IT-Service"},
@@ -245,4 +245,95 @@ test("relies on single-use Turnstile verification to reject a repeated token", a
     const responses = await Promise.all([send(), send()]);
     assert.deepEqual(responses.map(({status}) => status).sort(), [200, 400]);
     assert.equal(calls.filter(({url}) => url.startsWith("https://api.cloudflare.com/")).length, 1);
+});
+
+test("rejects redirects from both providers before reading bodies", async (t) => {
+    const warnings = t.mock.method(console, "warn", () => {});
+    let target;
+    let response;
+    const calls = mock(t, {
+        verify: () => target === "turnstile" ? response
+            : Response.json({success: true, hostname: "eiricha.com", action: "contact"}),
+        email: () => response
+    });
+    for (const [provider, expectedStatus, error, count] of [
+        ["turnstile", 503, "verification_unavailable", 1],
+        ["email_sending", 502, "delivery_unconfirmed", 2]
+    ]) {
+        target = provider;
+        for (const status of [301, 302, 303, 307, 308]) {
+            calls.length = 0;
+            response = new Response("sensitive response content", {status, headers: {
+                Location: "https://redirect.invalid/private-location"
+            }});
+            const actual = await send();
+            assert.equal(actual.status, expectedStatus);
+            assert.deepEqual(await actual.json(), {success: false, error});
+            assert.equal(response.bodyUsed, false);
+            assert.equal(calls.length, count);
+            assert(calls.every(({request}) => request.redirect === "manual"));
+            assert.deepEqual(warnings.mock.calls.at(-1).arguments, [
+                `[contact] ${provider}: unexpected_redirect (${status})`
+            ]);
+        }
+    }
+});
+
+test("logs only predefined transport and response failures for either provider", async (t) => {
+    const warnings = t.mock.method(console, "warn", () => {});
+    let target;
+    let failure;
+    let abort;
+    const timeouts = t.mock.method(AbortSignal, "timeout", () => {
+        abort = new AbortController();
+        return abort.signal;
+    });
+    const calls = mock(t, {
+        verify: () => target === "turnstile" ? failure()
+            : Response.json({success: true, hostname: "eiricha.com", action: "contact"}),
+        email: () => failure()
+    });
+    for (const [provider, status, error, durations] of [
+        ["turnstile", 503, "verification_unavailable", [8000]],
+        ["email_sending", 502, "delivery_unconfirmed", [8000, 12000]]
+    ]) {
+        target = provider;
+        for (const [reason, action, parsedInvalid] of [
+            ["network_failure", () => { throw new Error("private network error"); }],
+            ["timeout", () => { abort.abort(); throw new Error("private timeout error"); }],
+            ["http_failure (418)", () => new Response("private non-success body", {status: 418})],
+            ["invalid_provider_response", () => new Response("private invalid JSON")],
+            ["invalid_provider_response", () => Response.json({unexpected: "private field"}), true]
+        ]) {
+            calls.length = 0;
+            timeouts.mock.resetCalls();
+            failure = action;
+            const warningCount = warnings.mock.callCount();
+            const actual = await send();
+            // A parsed, structurally invalid Siteverify reply continues to fail verification with HTTP 400.
+            const invalidSiteverifyObject = provider === "turnstile" && parsedInvalid;
+            assert.equal(actual.status, invalidSiteverifyObject ? 400 : status);
+            assert.deepEqual(await actual.json(), {success: false, error: invalidSiteverifyObject ? "verification" : error});
+            assert.equal(calls.length, durations.length);
+            assert.deepEqual(timeouts.mock.calls.map(({arguments: args}) => args[0]), durations);
+            assert.deepEqual(warnings.mock.calls.slice(warningCount).map(({arguments: args}) => args), [
+                [`[contact] ${provider}: ${reason}`]
+            ]);
+        }
+    }
+});
+
+test("logs only recognized Siteverify codes and never sends after rejection", async (t) => {
+    const warnings = t.mock.method(console, "warn", () => {});
+    const calls = mock(t, {verify: () => Response.json({
+        success: false, "error-codes": ["invalid-input-response", "unapproved value", "internal-error"]
+    })});
+    const response = await send();
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {success: false, error: "verification_unavailable"});
+    assert.equal(calls.length, 1);
+    assert.deepEqual(warnings.mock.calls.map(({arguments: args}) => args), [
+        ["[contact] turnstile: siteverify_error (internal-error)"],
+        ["[contact] turnstile: siteverify_error (invalid-input-response)"]
+    ]);
 });
