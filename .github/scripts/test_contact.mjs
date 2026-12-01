@@ -17,9 +17,10 @@ const valid = {
 
 function send({
     url = origin + "/api/contact", method = "POST", options = {},
-    headers = {}, body = JSON.stringify(valid)
+    headers = {}, body = JSON.stringify(valid), waitUntil
 } = {}) {
     return onRequest({
+        waitUntil,
         env: {...env, ...options}, request: new Request(url, {
             method,
             headers: {Origin: origin, "Content-Type": "application/json", ...headers},
@@ -335,5 +336,169 @@ test("logs only recognized Siteverify codes and never sends after rejection", as
     assert.deepEqual(warnings.mock.calls.map(({arguments: args}) => args), [
         ["[contact] turnstile: siteverify_error (internal-error)"],
         ["[contact] turnstile: siteverify_error (invalid-input-response)"]
+    ]);
+});
+
+const notificationRecipient = "arthur.eirich.88@gmail.com";
+const notificationOptions = {CONTACT_NOTIFICATION_ENABLED: "true", CONTACT_NOTIFICATION_TO: notificationRecipient};
+
+test("queues exactly one static notification with the bound Pages context after STRATO acceptance", async (t) => {
+    const tasks = [];
+    const pendingPrimary = Promise.withResolvers();
+    const pendingNotification = Promise.withResolvers();
+    const primaryStarted = Promise.withResolvers();
+    let emails = 0;
+    const calls = mock(t, {email: () => {
+        if (++emails !== 1) return pendingNotification.promise;
+        primaryStarted.resolve();
+        return pendingPrimary.promise;
+    }});
+    const responsePromise = send({options: notificationOptions, waitUntil(task) {
+        assert.equal(this.env.CONTACT_NOTIFICATION_ENABLED, "true");
+        assert.equal(this.request.method, "POST");
+        tasks.push(task);
+    }});
+    // Hold the primary response until the request has reached Email Sending.
+    await Promise.race([
+        primaryStarted.promise,
+        responsePromise.then(() => assert.fail("Contact responded without attempting primary delivery"))
+    ]);
+    assert.equal(tasks.length, 0);
+    pendingPrimary.resolve(Response.json({
+        success: true, result: {message_id: "primary-id", queued: [recipient]}
+    }));
+    const response = await responsePromise;
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {success: true});
+    assert.equal(tasks.length, 1);
+    assert.equal(calls.length, 3);
+    const primary = JSON.parse(calls[1].request.body);
+    assert.equal(primary.to, recipient);
+    assert.equal(primary.reply_to, valid.contact);
+    const notice = calls[2].request;
+    assert.equal(notice.redirect, "manual");
+    assert.deepEqual(JSON.parse(notice.body), {
+        from: {address: "anfragen@eiricha.com", name: "Eirich IT-Service"},
+        to: notificationRecipient,
+        subject: "🔔 Neue Kundenanfrage – Eirich IT-Service",
+        text: `Eine neue Kundenanfrage wurde über das Kontaktformular auf eiricha.com angenommen.
+
+Die vollständige Anfrage findest du in deinem Geschäftspostfach:
+
+kontakt@eiricha.com
+
+STRATO Webmail öffnen:
+https://webmail.strato.de/`
+    });
+    pendingNotification.resolve(Response.json({
+        success: true, result: {message_id: "notification-id", delivered: [notificationRecipient]}
+    }));
+    await tasks[0];
+    assert.equal(emails, 2);
+});
+
+test("invalid or disabled notification settings do not interfere with the primary enquiry", async (t) => {
+    const warnings = t.mock.method(console, "warn", () => {});
+    const calls = mock(t);
+    for (const [options, expectWarning] of [
+        [{}, false],
+        [{...notificationOptions, CONTACT_NOTIFICATION_ENABLED: "false"}, false],
+        [{CONTACT_NOTIFICATION_ENABLED: "true"}, true],
+        [{...notificationOptions, CONTACT_NOTIFICATION_TO: recipient}, true],
+        [{...notificationOptions, CONTACT_NOTIFICATION_TO: notificationRecipient + " "}, true]
+    ]) {
+        calls.length = 0;
+        warnings.mock.resetCalls();
+        const waitUntil = t.mock.fn();
+        assert.equal((await send({options, waitUntil})).status, 200);
+        assert.equal(waitUntil.mock.callCount(), 0);
+        assert.equal(calls.length, 2);
+        assert.equal(JSON.parse(calls[1].request.body).to, recipient);
+        assert.deepEqual(warnings.mock.calls.map(({arguments: args}) => args),
+            expectWarning ? [["[contact] email_notification: invalid_configuration"]] : []);
+    }
+});
+
+test("invalid, blocked or unconfirmed primary submissions never schedule notifications", async (t) => {
+    t.mock.method(console, "warn", () => {});
+    let turnstileAccepted = true;
+    let emailReply = () => new Response("private provider body", {status: 502});
+    const calls = mock(t, {
+        verify: () => turnstileAccepted ? Response.json({success: true, hostname: "eiricha.com", action: "contact"})
+            : Response.json({success: false, "error-codes": ["invalid-input-response"]}),
+        email: () => emailReply()
+    });
+    const waitUntil = t.mock.fn();
+    const submit = (params = {}) => send({options: notificationOptions, waitUntil, ...params});
+    assert.equal((await submit({body: JSON.stringify({...valid, CONTACT_NOTIFICATION_TO: notificationRecipient})})).status, 400);
+    assert.equal((await submit({url: "https://preview.pages.dev/api/contact"})).status, 404);
+    assert.equal((await submit({options: {...notificationOptions, CONTACT_BACKEND_ENABLED: "false"}})).status, 404);
+    assert.equal(calls.length, 0);
+
+    turnstileAccepted = false;
+    assert.equal((await submit()).status, 400);
+    assert.equal(calls.length, 1);
+
+    turnstileAccepted = true;
+    assert.equal((await submit()).status, 502);
+    emailReply = () => Response.json({success: true, result: {message_id: "wrong-destination", queued: [notificationRecipient]}});
+    assert.equal((await submit()).status, 502);
+    assert.equal(calls.length, 5);
+    assert.equal(waitUntil.mock.callCount(), 0);
+});
+
+test("notification failures and exceptions preserve primary success without retries", async (t) => {
+    const warnings = t.mock.method(console, "warn", () => {});
+    let failure;
+    let abort;
+    const timeouts = t.mock.method(AbortSignal, "timeout", () => {
+        abort = new AbortController();
+        return abort.signal;
+    });
+    let emailAttempts = 0;
+    const calls = mock(t, {email: () => ++emailAttempts % 2 === 1
+        ? Response.json({success: true, result: {message_id: "primary-id", delivered: [recipient]}})
+        : failure()});
+    for (const [reason, action] of [
+        ["network_failure", () => { throw new Error("private network error"); }],
+        ["timeout", () => { abort.abort(); throw new Error("private timeout error"); }],
+        ["unexpected_redirect (302)", () => new Response("private body", {
+            status: 302, headers: {Location: "https://redirect.invalid/private"}
+        })],
+        ["http_failure (500)", () => new Response("private body", {status: 500})],
+        ["invalid_provider_response", () => new Response("private invalid JSON")],
+        ["provider_rejected", () => Response.json({
+            success: true, result: {message_id: "notification-id", suppressed_recipients: [notificationRecipient]}
+        })]
+    ]) {
+        const tasks = [];
+        calls.length = 0;
+        warnings.mock.resetCalls();
+        timeouts.mock.resetCalls();
+        failure = action;
+        const response = await send({options: notificationOptions, waitUntil(task) { tasks.push(task); }});
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), {success: true});
+        assert.equal(tasks.length, 1);
+        await tasks[0];
+        assert.equal(calls.length, 3);
+        assert.deepEqual(timeouts.mock.calls.map(({arguments: args}) => args[0]), [8000, 12000, 12000]);
+        assert.deepEqual(warnings.mock.calls.map(({arguments: args}) => args), [
+            [`[contact] email_notification: ${reason}`]
+        ]);
+    }
+});
+
+test("a failed waitUntil registration preserves success and does not start an untracked send", async (t) => {
+    const warnings = t.mock.method(console, "warn", () => {});
+    const calls = mock(t);
+    const response = await send({options: notificationOptions, waitUntil() {
+        throw new Error("private scheduling failure");
+    }});
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {success: true});
+    assert.equal(calls.length, 2);
+    assert.deepEqual(warnings.mock.calls.map(({arguments: args}) => args), [
+        ["[contact] email_notification: scheduling_failure"]
     ]);
 });

@@ -423,7 +423,13 @@ test("contact builds independently of either analytics product and keeps FormSub
         assert(activeNotice.includes("Cloudflare Email Sending"));
         assert(activeNotice.includes("kontakt@eiricha.com"));
         assert(activeNotice.includes("30"));
-        assert(!activeNotice.includes("Gmail"));
+        assert(activeNotice.includes("Gmail"));
+        assert(activeNotice.replace(/\s+/g, " ").includes(language === "en"
+            ? "no enquiry content or customer contact information"
+            : "weder den Inhalt der Anfrage noch Kontaktdaten"));
+        assert(!activeNotice.includes(legacyAddress));
+        assert(!html.includes("CONTACT_NOTIFICATION_ENABLED"));
+        assert(!html.includes("CONTACT_NOTIFICATION_TO"));
     }
     build("feature", "true");
     checkPublicAddresses();

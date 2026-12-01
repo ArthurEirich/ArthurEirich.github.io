@@ -2,6 +2,16 @@ import {productionOrigin, services} from "../../analytics-schema.mjs";
 
 const sender = "anfragen@eiricha.com";
 const approvedRecipient = "kontakt@eiricha.com";
+const approvedNotificationRecipient = "arthur.eirich.88@gmail.com";
+const notification = {
+    from: {address: sender, name: "Eirich IT-Service"},
+    to: approvedNotificationRecipient,
+    subject: "🔔 Neue Kundenanfrage – Eirich IT-Service",
+    text: "Eine neue Kundenanfrage wurde über das Kontaktformular auf eiricha.com angenommen.\n\n" +
+        "Die vollständige Anfrage findest du in deinem Geschäftspostfach:\n\n" +
+        "kontakt@eiricha.com\n\n" +
+        "STRATO Webmail öffnen:\nhttps://webmail.strato.de/"
+};
 const action = "contact";
 const maxBytes = 16_384;
 const fields = ["name", "contact", "service", "message", "language", "privacy", "honeypot", "token"];
@@ -140,8 +150,12 @@ async function deliver(form, env, recipient) {
         ].join("\n")
     };
     if (form.email) data.reply_to = form.email;
+    return sendEmail(env, data, "email_sending");
+}
+
+async function sendEmail(env, data, provider) {
     const response = await requestProvider(
-        "email_sending",
+        provider,
         `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/email/sending/send`,
         {
             method: "POST",
@@ -157,11 +171,33 @@ async function deliver(form, env, recipient) {
     const {success, result} = response ?? {};
     const acceptedDestinations = [result?.delivered, result?.queued].filter(Array.isArray);
     if (success === true && Boolean(result?.message_id) &&
-        acceptedDestinations.some((addresses) => addresses.includes(recipient))) return true;
+        acceptedDestinations.some((addresses) => addresses.includes(data.to))) return true;
     const rejected = success === false || (success === true && Boolean(result?.message_id) &&
         [result.delivered, result.queued, result.permanent_bounces, result.suppressed_recipients].some(Array.isArray));
-    warnProvider("email_sending", rejected ? "provider_rejected" : "invalid_provider_response");
+    warnProvider(provider, rejected ? "provider_rejected" : "invalid_provider_response");
     return false;
+}
+
+function scheduleNotification(context) {
+    const {env} = context;
+    if (env.CONTACT_NOTIFICATION_ENABLED !== "true") return;
+    if (env.CONTACT_NOTIFICATION_TO !== approvedNotificationRecipient) {
+        warnProvider("email_notification", "invalid_configuration");
+        return;
+    }
+    // Start only after the platform takes ownership of the background promise.
+    let registered = false;
+    const task = Promise.resolve()
+        .then(() => {
+            if (registered) return sendEmail(env, notification, "email_notification");
+        })
+        .catch(() => warnProvider("email_notification", "task_failure"));
+    try {
+        context.waitUntil(task);
+        registered = true;
+    } catch {
+        warnProvider("email_notification", "scheduling_failure");
+    }
 }
 
 const testCredential = /^[123]x0{8}/;
@@ -199,7 +235,8 @@ function hasValidConfiguration(env) {
     return valid;
 }
 
-export async function onRequest({request, env}) {
+export async function onRequest(context) {
+    const {request, env} = context;
     const url = new URL(request.url);
     if (url.origin !== productionOrigin || url.pathname !== "/api/contact" || url.search ||
         env.CONTACT_BACKEND_ENABLED !== "true" || (env.CF_PAGES_BRANCH && env.CF_PAGES_BRANCH !== "main")) {
@@ -232,7 +269,10 @@ export async function onRequest({request, env}) {
         return reply(503, "verification_unavailable");
     }
     try {
-        if (await deliver(form, env, env.CONTACT_EMAIL_TO)) return reply(200);
+        if (await deliver(form, env, env.CONTACT_EMAIL_TO)) {
+            scheduleNotification(context);
+            return reply(200);
+        }
     } catch {
         // The provider may already have accepted the message. Never retry here.
     }
