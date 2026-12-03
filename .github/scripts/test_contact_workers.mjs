@@ -21,7 +21,9 @@ const bindings = {
     TURNSTILE_SITE_KEY: "mockWorkerSiteKey",
     TURNSTILE_SECRET_KEY: "test-turnstile-credential",
     CONTACT_EMAIL_FROM: "anfragen@eiricha.com",
-    CONTACT_EMAIL_TO: "kontakt@eiricha.com"
+    CONTACT_EMAIL_TO: "kontakt@eiricha.com",
+    CONTACT_NOTIFICATION_ENABLED: "true",
+    CONTACT_NOTIFICATION_TO: "arthur.eirich.88@gmail.com"
 };
 
 let dir, runtime, exit, origin;
@@ -32,23 +34,40 @@ before(async () => {
     await cp("analytics-schema.mjs", join(dir, "analytics-schema.mjs"));
     await writeFile(join(dir, "entry.mjs"), `
         import {onRequest} from "./functions/api/contact.js";
-        export default {fetch(request, env) {
+        export default {fetch(request, env, ctx) {
             const {pathname} = new URL(request.url);
-            if (pathname === "/calls") return env.MOCK.fetch("https://mock.invalid/calls");
+            if (["/calls", "/notification", "/release"].includes(pathname)) {
+                return env.MOCK.fetch("https://mock.invalid" + pathname);
+            }
             if (pathname === "/unsupported-mode") {
                 return fetch("https://mock.invalid/unsupported-mode", {redirect: "error"})
                     .then(() => Response.json({rejected: false}))
                     .catch((error) => Response.json({rejected: error instanceof TypeError}));
             }
-            return onRequest({request: new Request("https://eiricha.com" + pathname, request), env});
+            const notify = pathname === "/notify";
+            return onRequest({
+                request: new Request("https://eiricha.com" + (notify ? "/api/contact" : pathname), request),
+                env: notify ? env : {...env, CONTACT_NOTIFICATION_ENABLED: "false"},
+                waitUntil: ctx.waitUntil.bind(ctx)
+            });
         }};
     `);
     await writeFile(join(dir, "transport.mjs"), `
         const calls = [];
+        const release = Promise.withResolvers();
+        let notification = null;
+        let completed = false;
         export default {async fetch(request) {
             const {hostname, pathname} = new URL(request.url);
             if (hostname === "mock.invalid" && pathname === "/calls") {
                 return Response.json(calls.splice(0));
+            }
+            if (hostname === "mock.invalid" && pathname === "/notification") {
+                return Response.json({notification, completed});
+            }
+            if (hostname === "mock.invalid" && pathname === "/release") {
+                release.resolve();
+                return new Response(null, {status: 204});
             }
             calls.push(hostname);
             if (hostname === "challenges.cloudflare.com" && pathname === "/turnstile/v0/siteverify") {
@@ -65,8 +84,16 @@ before(async () => {
             }
             if (hostname === "api.cloudflare.com" && pathname === "/client/v4/accounts/${account}/email/sending/send") {
                 const payload = await request.json();
-                if (request.headers.get("Authorization") !== "Bearer test-email-credential" ||
-                    payload.to !== "kontakt@eiricha.com") return new Response("", {status: 403});
+                if (request.headers.get("Authorization") !== "Bearer test-email-credential") {
+                    return new Response("", {status: 403});
+                }
+                if (payload.to === "arthur.eirich.88@gmail.com") {
+                    notification = payload;
+                    await Promise.race([release.promise, scheduler.wait(2000)]);
+                    completed = true;
+                    return Response.json({success: true, result: {message_id: "notice-id", queued: [payload.to]}});
+                }
+                if (payload.to !== "kontakt@eiricha.com") return new Response("", {status: 403});
                 const redirect = /^Name: redirect-(\\d+)\\n/.exec(payload.text);
                 if (redirect) return new Response("untrusted response body", {
                     status: Number(redirect[1]), headers: {Location: "https://redirect.invalid/"}
@@ -122,8 +149,8 @@ after(async () => {
     if (dir) await rm(dir, {recursive: true, force: true});
 });
 
-async function submit(options = {}) {
-    const response = await fetch(origin + "/api/contact", {
+async function submit(options = {}, path = "/api/contact") {
+    const response = await fetch(origin + path, {
         method: "POST",
         headers: {Origin: "https://eiricha.com", "Content-Type": "application/json"},
         body: JSON.stringify({
@@ -166,4 +193,31 @@ test("real runtime blocks every redirect status from Email Sending without anoth
         }], `HTTP ${status}`);
         assert.deepEqual(await calls(), ["challenges.cloudflare.com", "api.cloudflare.com"]);
     }
+});
+
+test("workerd keeps the notification alive after the contact response has finished", async () => {
+    assert.deepEqual(await submit({token: "invalid"}, "/notify"), [400, {
+        success: false, error: "verification"
+    }]);
+    assert.deepEqual(await calls(), ["challenges.cloudflare.com"]);
+    assert.deepEqual(await submit({}, "/notify"), [200, {success: true}]);
+    async function waitFor(predicate) {
+        for (let attempt = 0; attempt < 100; attempt++) {
+            const state = await (await fetch(origin + "/notification")).json();
+            if (predicate(state)) return state;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.fail("The mock transport did not reach the expected notification state");
+    }
+    const pending = await waitFor(({notification}) => notification !== null);
+    assert.equal(pending.completed, false);
+    assert.deepEqual(Object.keys(pending.notification).sort(), ["from", "subject", "text", "to"]);
+    assert.equal(pending.notification.to, "arthur.eirich.88@gmail.com");
+    assert.equal(pending.notification.subject, "🔔 Neue Kundenanfrage – Eirich IT-Service");
+    assert(!pending.notification.text.includes("customer@example.test"));
+    assert(!pending.notification.text.includes("Integration test"));
+    assert(!pending.notification.text.includes("Test data"));
+    assert.equal((await fetch(origin + "/release", {method: "POST"})).status, 204);
+    await waitFor(({completed}) => completed);
+    assert.deepEqual(await calls(), ["challenges.cloudflare.com", "api.cloudflare.com", "api.cloudflare.com"]);
 });

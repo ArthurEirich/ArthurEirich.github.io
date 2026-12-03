@@ -1,6 +1,6 @@
 # Migrate the contact form to Cloudflare Email Sending
 
-The deployed default continues to use FormSubmit. The first-party endpoint and bilingual form are switched together only in a new production build with `CONTACT_BACKEND_ENABLED=true`. The flag is independent of consent and the conversion-analytics flag. Contact works with analytics rejected. There is no automatic provider fallback or delivery retry.
+The default build retains FormSubmit as an independent rollback option. The owner confirmed first-party production delivery for German and English email enquiries and a German phone-only enquiry on 1 December 2026. The first-party endpoint and bilingual form are switched together only in a new production build with `CONTACT_BACKEND_ENABLED=true`. The flag is independent of consent and the conversion-analytics flag. Contact works with analytics rejected. There is no automatic provider fallback or delivery retry.
 
 ## What the platform supports
 
@@ -70,6 +70,23 @@ Next, complete Turnstile and submit one controlled enquiry from the live form. E
 4. With browser Network tools, block the widget script and verify the contact alternatives remain available. Test an expired token and provider failure in the isolated mock setup. Inputs must remain intact, and retrying an ambiguous send is a manual decision. The browser locks the current submission and the single-use Turnstile token blocks replay; a new valid token can represent a new submission. There is no cross-request enquiry store.
 5. If cutover fails, unset the flag and redeploy. Verify both languages restore the existing FormSubmit endpoint and personal Gmail disclosure, while direct email remains `kontakt@eiricha.com`. An urgent rollback can use the previous successful Pages deployment; turn off the runtime flag or block the first-party route if necessary until the rollback is live. Never forward a failed first-party submission automatically to FormSubmit.
 6. After successful delivery verification and monitoring, remove the legacy FormSubmit form configuration and current-processing text in a separate approved change. Keep an appropriate legacy retention notice while applicable. Revoke any obsolete configuration only after the rollback window closes.
+
+## Optional Gmail owner notification
+
+Leave notifications disabled until explicitly approved. Verify that both Email Sending recipients are verified in the same Cloudflare account. The owner confirmed `kontakt@eiricha.com` for primary delivery and `arthur.eirich.88@gmail.com` for the optional notice. To enable the notice, set these **Production runtime variables** on the Pages project and use an approved deployment.
+
+| Name | Value |
+| --- | --- |
+| `CONTACT_NOTIFICATION_ENABLED` | `true` enables notifications. Unset or any other value leaves them disabled. |
+| `CONTACT_NOTIFICATION_TO` | Exactly `arthur.eirich.88@gmail.com`. A missing or mismatched value skips the notice while primary delivery continues. |
+
+Keep `CONTACT_EMAIL_FROM=anfragen@eiricha.com` and `CONTACT_EMAIL_TO=kontakt@eiricha.com`. No new secret or binding is needed. Preview stays disabled. This setting is independent of backend activation and both analytics flags.
+
+After Email Sending confirms STRATO acceptance, the Function schedules a separate email with Pages Functions `waitUntil()`. The notice contains only fixed text and the STRATO Webmail link. It carries no enquiry content, customer contact details, attachments or customer Reply-To. Google can process delivery metadata. An accepted notice can still be filtered or fail to arrive in Gmail. Notifications are best effort and a failure leaves the successful primary response intact. The Function never retries either send automatically.
+
+For the approved production smoke test, submit one controlled enquiry. Confirm HTTP 200 and the complete message in STRATO, then look for exactly one generic notice in Gmail. Confirm the fixed German subject and body, absence of customer data and absence of customer Reply-To. If the notice fails, tail the active deployment and look for `[contact] email_notification`. The warnings contain only fixed reason codes and numeric statuses where applicable. Check the inbox, spam and Activity Log before repeating the form test.
+
+To roll back only notices, unset `CONTACT_NOTIFICATION_ENABLED` and deploy the approved configuration. The primary contact backend can remain enabled. FormSubmit is still available via its separate backend rollback procedure. A notice already accepted by Email Sending can still arrive after rollback.
 
 ## Abuse and privacy
 
